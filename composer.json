@@ -20,6 +20,7 @@
     },
     "scripts": {
         "test": "phpunit --colors=always",
+        "test-js": "node --test tests/js/",
         "post-install-cmd": [
             "php -r \"copy(__DIR__.'/assets/seba1rx_tabmanagerclient.js', getcwd().'/seba1rx_tabmanagerclient.js');\""
         ],

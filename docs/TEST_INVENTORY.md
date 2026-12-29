@@ -134,6 +134,60 @@ Test file: `tests/TabManagerTest.php` — run with `composer test`.
 
 ---
 
+## `TabManager::cleanupInactiveTabs()` with presence — `setPresence()` (1.3.0)
+
+| # | Scenario | Expected |
+|---|----------|----------|
+| 1 | Reliable presence, hidden tab: `is_active=false`, `last_active` 2 h ago, `lastSeen` 30 s ago | Kept |
+| 2 | Reliable presence, reloading tab: `is_active=false`, `last_active` 120 s ago (threshold 60), `lastSeen` 5 s ago | Kept |
+| 3 | Reliable presence, `is_active=true` but `max(last_active, lastSeen)` past threshold | Removed |
+| 4 | Reliable presence, `last_active` recent and `lastSeen` old | Kept (max wins) |
+| 5 | Reliable presence, tabs unknown to the source | Usual rule (inactive+stale removed, active kept) |
+| 6 | Two tabs | `lastSeen()` called exactly once with both ids |
+| 7 | No tabs | `lastSeen()` not called |
+| 8 | Non-integer `lastSeen` value | Treated as unknown |
+| 9 | `isReliable() === false` | Usual rule; `lastSeen()` not called |
+| 10 | `lastSeen()` throws | Usual rule; logged; not propagated |
+| 11 | `isReliable()` throws | Usual rule; `lastSeen()` not called |
+| 12 | `setPresence(null)` after a source | Usual rule; old source not called |
+
+---
+
+## `TabManager::onTabsRemoved(callable $listener)` (1.3.0)
+
+| # | Scenario | Expected |
+|---|----------|----------|
+| 1 | Two tabs removed | Listener called once with `[UUID_A, UUID_C]` |
+| 2 | Nothing removed | Listener not called |
+| 3 | First listener throws | Tab still removed; second listener still called; error logged |
+
+---
+
+## JS client (`tests/js/tabmanagerclient.test.cjs`, `node --test tests/js/`)
+
+| # | Scenario | Expected |
+|---|----------|----------|
+| 1 | No `useLiveness` | Heartbeat on while visible, off when hidden, back with a status check when visible |
+| 2 | `connected` / `disconnected` / `unavailable` | Heartbeat off / on / on; each fallback runs a status check first |
+| 3 | `available` | Nothing |
+| 4 | `disconnected` while hidden | Heartbeat stays off |
+| 5 | Visible again while connected | Status check runs; heartbeat stays off |
+| 6 | `connected` with `reconnected: true` | `tabStatus.check()`; first connection does not check |
+| 7 | Reconnection finds the tab gone | `tabmanager:session-lost` dispatched |
+| 8 | `disconnected` after `sessionLost()` | Heartbeat stays off |
+| 9 | `useLiveness(null)` | Source detached; heartbeat restored |
+| 10 | `sessionLost()` | Heartbeat off; event with `detail.tabId` |
+| 11 | `tabStatus.check()` on an unindexed tab | Returns `false`, goes through `sessionLost()` |
+| 12 | Visible on a lost tab | Event dispatched once; heartbeat off |
+| 13 | `resume` event | `tabStatus.check()` |
+| 14 | Tab deleted while connected, then `disconnected` | `session-lost` once; heartbeat stays off, no beat sent |
+| 15 | `useLiveness()` replaced while connected | `connected` reset, heartbeat on until the new source connects |
+| 16 | `sessionLost()` twice | One event; another after the tab is indexed again and lost again |
+| 17 | Two concurrent `tabStatus.check()` | One request |
+| 18 | `resume` + `visibilitychange` on a lost tab | One request, one event |
+
+---
+
 ## `TabManager::debug(): array`
 
 | # | Scenario | Expected |

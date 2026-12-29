@@ -2,6 +2,7 @@
 namespace Seba1rx\TabManager;
 
 use Seba1rx\TabManager\Contracts\SessionStoreInterface;
+use Seba1rx\TabManager\Contracts\TabPresenceInterface;
 
 /**
  * TabManager
@@ -14,6 +15,20 @@ class TabManager
     public const SESSION_KEY = 'tabs';
 
     protected SessionStoreInterface $store;
+
+    /**
+     * Optional presence source consulted by cleanupInactiveTabs().
+     *
+     * @var TabPresenceInterface|null
+     */
+    protected ?TabPresenceInterface $presence = null;
+
+    /**
+     * Listeners registered with onTabsRemoved().
+     *
+     * @var list<callable(list<string>): void>
+     */
+    protected array $tabsRemovedListeners = [];
 
     /**
      * @param SessionStoreInterface|null $store
@@ -243,6 +258,13 @@ class TabManager
      * $olderThanSeconds seconds. Active tabs are never removed regardless of age.
      * Returns the number of tabs removed.
      *
+     * With a reliable presence source (setPresence()), a tab the source knows is
+     * removed only when max(last_active, lastSeen) is older than the threshold,
+     * regardless of is_active. Tabs the source does not know, and every tab when
+     * the source is absent, unreliable or throws, follow the rule above.
+     * lastSeen() is called at most once per cleanup. onTabsRemoved() listeners
+     * run after the removal is saved.
+     *
      * @param int $olderThanSeconds Tabs inactive for longer than this are deleted.
      *                              Values <= 0 are treated as a no-op and return 0.
      * @return int Number of tabs removed.
@@ -253,22 +275,113 @@ class TabManager
 
         $tabmanager = $this->store->get('tabmanager', ['tabs' => []]);
         $cutoff     = time() - $olderThanSeconds;
-        $removed    = 0;
+        $removedIds = [];
+        $lastSeen   = $this->presenceLastSeen(array_keys($tabmanager['tabs']));
 
         foreach ($tabmanager['tabs'] as $tabId => $tab) {
-            if (($tab['is_active'] ?? true) === false
-                && ($tab['last_active'] ?? PHP_INT_MAX) < $cutoff
-            ) {
+            $id = (string) $tabId;
+
+            if ($lastSeen !== null && isset($lastSeen[$id])) {
+                // The presence source sees tabs the heartbeat cannot (hidden,
+                // frozen, reloading), so is_active is not trusted here: it is
+                // false during a reload until the next heartbeat.
+                $stale = max($tab['last_active'] ?? PHP_INT_MAX, $lastSeen[$id]) < $cutoff;
+            } else {
+                $stale = ($tab['is_active'] ?? true) === false
+                    && ($tab['last_active'] ?? PHP_INT_MAX) < $cutoff;
+            }
+
+            if ($stale) {
                 unset($tabmanager['tabs'][$tabId]);
-                $removed++;
+                $removedIds[] = $id;
             }
         }
 
-        if ($removed > 0) {
+        if ($removedIds !== []) {
             $this->store->set('tabmanager', $tabmanager);
+            $this->notifyTabsRemoved($removedIds);
         }
 
-        return $removed;
+        return count($removedIds);
+    }
+
+    /**
+     * Sets (or clears, with null) the presence source consulted by
+     * cleanupInactiveTabs(). Without one, cleanup uses only is_active and
+     * last_active, exactly as before 1.3.0.
+     *
+     * @param TabPresenceInterface|null $presence Presence source, or null to remove it.
+     * @return void Replaces the presence source used by later cleanups.
+     */
+    public function setPresence(?TabPresenceInterface $presence): void
+    {
+        $this->presence = $presence;
+    }
+
+    /**
+     * Registers a listener called after cleanupInactiveTabs() removes tabs.
+     *
+     * The listener receives the list<string> of removed tab UUIDs. It is not
+     * called when nothing was removed. A listener that throws does not undo
+     * the cleanup nor stop the other listeners; the error is logged with
+     * error_log().
+     *
+     * @param callable(list<string>): void $listener
+     * @return void Appends the listener; listeners run in registration order.
+     */
+    public function onTabsRemoved(callable $listener): void
+    {
+        $this->tabsRemovedListeners[] = $listener;
+    }
+
+    /**
+     * Asks the presence source for the last proof of life of the given tabs.
+     *
+     * Returns null when there is no source, it is not reliable, there are no
+     * tabs, or it fails: a failing source must never cause a deletion, so
+     * the caller then falls back to the heartbeat rule.
+     *
+     * @param array<int, int|string> $tabIds
+     * @return array<string, int>|null Map of tab UUID to Unix time, or null to use the heartbeat rule.
+     */
+    protected function presenceLastSeen(array $tabIds): ?array
+    {
+        if ($this->presence === null || $tabIds === []) return null;
+
+        try {
+            if (!$this->presence->isReliable()) return null;
+
+            $seen = $this->presence->lastSeen(array_map('strval', array_values($tabIds)));
+        } catch (\Throwable $e) {
+            error_log('[TabManager] Presence source failed, using heartbeat rule: ' . $e->getMessage());
+            return null;
+        }
+
+        $result = [];
+        foreach ($seen as $tabId => $time) {
+            if (is_int($time)) {
+                $result[(string) $tabId] = $time;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Calls every onTabsRemoved() listener with the removed tab UUIDs.
+     *
+     * @param list<string> $tabIds
+     * @return void Runs the listeners; exceptions are logged and swallowed.
+     */
+    protected function notifyTabsRemoved(array $tabIds): void
+    {
+        foreach ($this->tabsRemovedListeners as $listener) {
+            try {
+                $listener($tabIds);
+            } catch (\Throwable $e) {
+                error_log('[TabManager] onTabsRemoved listener failed: ' . $e->getMessage());
+            }
+        }
     }
 
     /**

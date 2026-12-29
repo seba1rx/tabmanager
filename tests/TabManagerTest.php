@@ -60,6 +60,12 @@ class TabManagerTest extends TestCase
 
     private ArraySessionStore $store;
 
+    /** error_log ini value saved by captureErrorLog(), restored in tearDown(). */
+    private ?string $previousErrorLog = null;
+
+    /** Temp file receiving error_log() output while captured. */
+    private ?string $errorLogFile = null;
+
     protected function setUp(): void
     {
         $this->store = new ArraySessionStore();
@@ -69,6 +75,11 @@ class TabManagerTest extends TestCase
 
     protected function tearDown(): void
     {
+        if ($this->errorLogFile !== null) {
+            ini_set('error_log', (string) $this->previousErrorLog);
+            @unlink($this->errorLogFile);
+            $this->errorLogFile = null;
+        }
         unset($_SERVER['HTTP_X_TABMANAGER_TABID']);
         $_COOKIE = [];
         if (session_status() === PHP_SESSION_ACTIVE) {
@@ -871,6 +882,253 @@ class TabManagerTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
+    // cleanupInactiveTabs with presence (setPresence) and onTabsRemoved
+    // -------------------------------------------------------------------------
+
+    /** Sets is_active / last_active of a registered tab directly in the store. */
+    private function setTabState(string $tabId, bool $isActive, int $lastActive): void
+    {
+        $tabmanager = $this->store->get('tabmanager');
+        $tabmanager['tabs'][$tabId]['is_active']   = $isActive;
+        $tabmanager['tabs'][$tabId]['last_active'] = $lastActive;
+        $this->store->set('tabmanager', $tabmanager);
+    }
+
+    /** Sends error_log() output to a temp file until tearDown(); returns its path. */
+    private function captureErrorLog(): string
+    {
+        $file                   = (string) tempnam(sys_get_temp_dir(), 'tm-log-');
+        $this->previousErrorLog = (string) ini_get('error_log');
+        $this->errorLogFile     = $file;
+        ini_set('error_log', $file);
+        return $file;
+    }
+
+    public function testCleanupWithReliablePresenceKeepsHiddenTabSeenRecently(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        // Hidden tab: heartbeat stopped long ago and is_active was left false
+        $this->setTabState(self::UUID_A, false, time() - 7200);
+
+        $tm->setPresence(new FakeTabPresence([self::UUID_A => time() - 30]));
+
+        $this->assertSame(0, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayHasKey(self::UUID_A, $this->tabs());
+    }
+
+    public function testCleanupWithReliablePresenceKeepsReloadingTab(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        // beforeunload of a reload marked it inactive; last_active is past the threshold
+        $this->setTabState(self::UUID_A, false, time() - 120);
+
+        $tm->setPresence(new FakeTabPresence([self::UUID_A => time() - 5]));
+
+        $this->assertSame(0, $tm->cleanupInactiveTabs(60));
+        $this->assertArrayHasKey(self::UUID_A, $this->tabs());
+    }
+
+    public function testCleanupWithReliablePresenceRemovesTabNotSeenEvenIfActive(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        // is_active stayed true (mobile: no beforeunload) but the tab is gone
+        $this->setTabState(self::UUID_A, true, time() - 7200);
+
+        $tm->setPresence(new FakeTabPresence([self::UUID_A => time() - 5000]));
+
+        $this->assertSame(1, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayNotHasKey(self::UUID_A, $this->tabs());
+    }
+
+    public function testCleanupWithReliablePresenceUsesLastActiveWhenNewerThanLastSeen(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $this->setTabState(self::UUID_A, false, time() - 100);
+
+        $tm->setPresence(new FakeTabPresence([self::UUID_A => time() - 9000]));
+
+        $this->assertSame(0, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayHasKey(self::UUID_A, $this->tabs());
+    }
+
+    public function testCleanupWithReliablePresenceAppliesHeartbeatRuleToUnknownTabs(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $tm->indexNewTab(self::UUID_B);
+        $tm->indexNewTab(self::UUID_C);
+        $this->setTabState(self::UUID_A, false, time() - 7200); // unknown, stale, inactive → removed
+        $this->setTabState(self::UUID_B, true,  time() - 7200); // unknown, active → kept
+        $this->setTabState(self::UUID_C, false, time() - 7200); // known, seen recently → kept
+
+        $tm->setPresence(new FakeTabPresence([self::UUID_C => time()]));
+
+        $this->assertSame(1, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayNotHasKey(self::UUID_A, $this->tabs());
+        $this->assertArrayHasKey(self::UUID_B, $this->tabs());
+        $this->assertArrayHasKey(self::UUID_C, $this->tabs());
+    }
+
+    public function testCleanupCallsLastSeenOnceWithAllTabIds(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $tm->indexNewTab(self::UUID_B);
+
+        $presence = new FakeTabPresence([]);
+        $tm->setPresence($presence);
+        $tm->cleanupInactiveTabs(3600);
+
+        $this->assertSame([[self::UUID_A, self::UUID_B]], $presence->calls);
+    }
+
+    public function testCleanupDoesNotCallLastSeenWhenThereAreNoTabs(): void
+    {
+        $tm       = new TabManager($this->store);
+        $presence = new FakeTabPresence([]);
+        $tm->setPresence($presence);
+
+        $this->assertSame(0, $tm->cleanupInactiveTabs(3600));
+        $this->assertSame([], $presence->calls);
+    }
+
+    public function testCleanupIgnoresNonIntegerLastSeenValues(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $this->setTabState(self::UUID_A, true, time() - 7200);
+
+        // A malformed value counts as "unknown": the heartbeat rule keeps the active tab
+        $tm->setPresence(new FakeTabPresence([self::UUID_A => 'yesterday']));
+
+        $this->assertSame(0, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayHasKey(self::UUID_A, $this->tabs());
+    }
+
+    public function testCleanupWithUnreliablePresenceUsesHeartbeatRule(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $tm->indexNewTab(self::UUID_B);
+        $this->setTabState(self::UUID_A, false, time() - 7200); // removed by heartbeat rule
+        $this->setTabState(self::UUID_B, true,  time() - 7200); // kept by heartbeat rule
+
+        $presence = new FakeTabPresence(
+            [self::UUID_A => time(), self::UUID_B => time() - 9000],
+            reliable: false,
+        );
+        $tm->setPresence($presence);
+
+        $this->assertSame(1, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayNotHasKey(self::UUID_A, $this->tabs());
+        $this->assertArrayHasKey(self::UUID_B, $this->tabs());
+        $this->assertSame([], $presence->calls, 'lastSeen() must not be called when unreliable');
+    }
+
+    public function testCleanupFallsBackWhenLastSeenThrows(): void
+    {
+        $log = $this->captureErrorLog();
+        $tm  = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $tm->indexNewTab(self::UUID_B);
+        $this->setTabState(self::UUID_A, false, time() - 7200);
+        $this->setTabState(self::UUID_B, true,  time() - 7200);
+
+        $tm->setPresence(new FakeTabPresence([], throwOn: 'lastSeen'));
+
+        $this->assertSame(1, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayNotHasKey(self::UUID_A, $this->tabs());
+        $this->assertArrayHasKey(self::UUID_B, $this->tabs());
+        $this->assertStringContainsString('Presence source failed', (string) file_get_contents($log));
+    }
+
+    public function testCleanupFallsBackWhenIsReliableThrows(): void
+    {
+        $this->captureErrorLog();
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $this->setTabState(self::UUID_A, true, time() - 7200);
+
+        $presence = new FakeTabPresence([self::UUID_A => time() - 9000], throwOn: 'isReliable');
+        $tm->setPresence($presence);
+
+        $this->assertSame(0, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayHasKey(self::UUID_A, $this->tabs());
+        $this->assertSame([], $presence->calls);
+    }
+
+    public function testSetPresenceNullRestoresHeartbeatRule(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $this->setTabState(self::UUID_A, false, time() - 7200);
+
+        $presence = new FakeTabPresence([self::UUID_A => time()]);
+        $tm->setPresence($presence);
+        $tm->setPresence(null);
+
+        $this->assertSame(1, $tm->cleanupInactiveTabs(3600));
+        $this->assertSame([], $presence->calls);
+    }
+
+    public function testOnTabsRemovedReceivesRemovedIds(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $tm->indexNewTab(self::UUID_B);
+        $tm->indexNewTab(self::UUID_C);
+        $this->setTabState(self::UUID_A, false, time() - 7200);
+        $this->setTabState(self::UUID_C, false, time() - 7200);
+
+        $received = [];
+        $tm->onTabsRemoved(function (array $ids) use (&$received): void {
+            $received[] = $ids;
+        });
+
+        $this->assertSame(2, $tm->cleanupInactiveTabs(3600));
+        $this->assertSame([[self::UUID_A, self::UUID_C]], $received);
+    }
+
+    public function testOnTabsRemovedNotCalledWhenNothingRemoved(): void
+    {
+        $tm = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+
+        $called = false;
+        $tm->onTabsRemoved(function () use (&$called): void {
+            $called = true;
+        });
+
+        $this->assertSame(0, $tm->cleanupInactiveTabs(3600));
+        $this->assertFalse($called);
+    }
+
+    public function testOnTabsRemovedListenerThatThrowsDoesNotUndoCleanup(): void
+    {
+        $log = $this->captureErrorLog();
+        $tm  = new TabManager($this->store);
+        $tm->indexNewTab(self::UUID_A);
+        $this->setTabState(self::UUID_A, false, time() - 7200);
+
+        $second = null;
+        $tm->onTabsRemoved(function (): void {
+            throw new \RuntimeException('listener boom');
+        });
+        $tm->onTabsRemoved(function (array $ids) use (&$second): void {
+            $second = $ids;
+        });
+
+        $this->assertSame(1, $tm->cleanupInactiveTabs(3600));
+        $this->assertArrayNotHasKey(self::UUID_A, $this->tabs());
+        $this->assertSame([self::UUID_A], $second);
+        $this->assertStringContainsString('listener boom', (string) file_get_contents($log));
+    }
+
+    // -------------------------------------------------------------------------
     // Constructor store injection
     // -------------------------------------------------------------------------
 
@@ -893,5 +1151,44 @@ class TabManagerTest extends TestCase
         // Data lives in the custom store, not in $_SESSION
         $this->assertTrue($store->has('tabmanager'));
         $this->assertArrayHasKey(self::UUID_A, $store->get('tabmanager')['tabs']);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configurable TabPresenceInterface for the presence tests.
+// ---------------------------------------------------------------------------
+
+final class FakeTabPresence implements \Seba1rx\TabManager\Contracts\TabPresenceInterface
+{
+    /** @var list<list<string>> Arguments of every lastSeen() call. */
+    public array $calls = [];
+
+    /**
+     * @param array<string, mixed> $seen     Value returned by lastSeen().
+     * @param bool                 $reliable Value returned by isReliable().
+     * @param string|null          $throwOn  'lastSeen' or 'isReliable' to make that method throw.
+     */
+    public function __construct(
+        private array $seen,
+        private bool $reliable = true,
+        private ?string $throwOn = null,
+    ) {
+    }
+
+    public function lastSeen(array $tabIds): array
+    {
+        $this->calls[] = $tabIds;
+        if ($this->throwOn === 'lastSeen') {
+            throw new \RuntimeException('presence down');
+        }
+        return $this->seen;
+    }
+
+    public function isReliable(): bool
+    {
+        if ($this->throwOn === 'isReliable') {
+            throw new \RuntimeException('presence down');
+        }
+        return $this->reliable;
     }
 }

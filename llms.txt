@@ -135,7 +135,9 @@ $missing = $tm->get('none', 'default_value');   // 'default_value'
 | `destroyTabSession` | `destroyTabSession(string $tabId): void` | Removes the tab entry entirely; no-op if absent |
 | `markInactiveTab` | `markInactiveTab(string $tabId): void` | Sets `is_active = false`; no-op if absent |
 | `isTabIndexed` | `isTabIndexed(?string $tabId = null): bool` | Returns whether a tab is registered. No argument resolves the current tab via header/cookie; returns `false` if no ID found. |
-| `cleanupInactiveTabs` | `cleanupInactiveTabs(int $olderThanSeconds): int` | Removes inactive tabs whose `last_active` is older than the threshold. No-op for values ≤ 0. Returns count removed. |
+| `cleanupInactiveTabs` | `cleanupInactiveTabs(int $olderThanSeconds): int` | Removes inactive tabs whose `last_active` is older than the threshold. No-op for values ≤ 0. Returns count removed. With a reliable presence source, see "Websocket presence". |
+| `setPresence` | `setPresence(?TabPresenceInterface $presence): void` | Sets (or clears with `null`) the presence source consulted by `cleanupInactiveTabs()` |
+| `onTabsRemoved` | `onTabsRemoved(callable $listener): void` | Listener receives `list<string>` of ids removed by `cleanupInactiveTabs()`; not called when none removed; exceptions logged and swallowed |
 | `debug` | `debug(): array` | Returns summary of all tabs (`is_active`, `last_active` as `Y-m-d H:i:s`, `keys`, `size` bytes) |
 | `getTabId` | `getTabId(): ?string` _(protected)_ | Header first, then cookie fallback |
 | `getTabIdStrict` | `getTabIdStrict(): ?string` | Header only — no cookie fallback |
@@ -198,6 +200,10 @@ If neither is present, `set()` does nothing. If the tab is not registered, `set(
 | `TabManagerClient.heartbeat.send()` | `async () => void` | Sends one heartbeat POST |
 | `TabManagerClient.heartbeat.start()` | `() => void` | Starts the interval (idempotent) |
 | `TabManagerClient.heartbeat.stop()` | `() => void` | Clears the interval |
+| `TabManagerClient.tabStatus.check()` | `async () => boolean` | GETs tab-status; calls `sessionLost()` when not indexed; fails open (`true`) on error |
+| `TabManagerClient.sessionLost()` | `() => void` | Stops the heartbeat and dispatches `tabmanager:session-lost` `{ tabId }` |
+| `TabManagerClient.useLiveness(source)` | `(EventTarget\|null) => void` | Liveness source (websocket): heartbeat off while connected. See "Websocket presence" |
+| `TabManagerClient.liveness.connected` | `boolean` | True while the liveness source is connected |
 
 ## JS configuration globals (set before the script tag)
 
@@ -283,6 +289,8 @@ tab visible      → heartbeat.start() (interval every 30 s)
 tab hidden       → heartbeat.stop()
 tab visible again → heartbeat.send() immediately + heartbeat.start()
 beforeunload     → heartbeat.stop() + notifyTabClosed() via sendBeacon
+liveness source connected → heartbeat.stop() (stays off across visibility changes)
+liveness source disconnected/unavailable → heartbeat.start() if visible and not lost
 ```
 
 Server side: `touchTab($tabId)` updates `last_active` and sets `is_active = true`. Creates the tab if not yet indexed.
@@ -300,7 +308,7 @@ document.addEventListener('tabmanager:session-lost', (e) => {
 ```
 
 Key behaviors:
-- Fires only on `visibilitychange` to visible — not on initial page load.
+- Checked on `visibilitychange` to visible, on the Page Lifecycle `resume` event and, with `useLiveness()`, on every reconnection — not on initial page load. All paths end in `TabManagerClient.sessionLost()`.
 - Fails open (no event) if the endpoint is unreachable, to avoid false positives.
 - The heartbeat does NOT resume if the tab is no longer indexed.
 - For `php -S` setups, point `window.TABMANAGER_TAB_STATUS_URL` at a physical PHP file (see below).
@@ -329,6 +337,65 @@ Seba1rx\TabManager\TabManager::handleTabStatusRequest();
 ```
 
 Then set `window.TABMANAGER_TAB_STATUS_URL = 'tab_status.php'` in your HTML before loading the JS client.
+
+## Websocket presence (1.3.0, optional)
+
+Problem it solves: the heartbeat stops when a tab is hidden/frozen/discarded, `beforeunload` does not fire on mobile and
+does fire on reload (tab marked inactive until the next beat). Without presence, `cleanupInactiveTabs()` can delete a
+tab that is only hidden or reloading (**known limitation without presence**; `beforeunload` is unchanged in 1.3.0).
+
+PHP contract (owned by this package; implemented by e.g. `seba1rx/exhaust-websocket`):
+
+```php
+namespace Seba1rx\TabManager\Contracts;
+interface TabPresenceInterface
+{
+    /** @param list<string> $tabIds @return array<string, int> tab UUID => Unix time of last proof of life; omit unknown */
+    public function lastSeen(array $tabIds): array;
+    /** false = cannot vouch (server down, no recent renewals) → TabManager uses its usual rule */
+    public function isReliable(): bool;
+}
+```
+
+```php
+$tm->setPresence($presence);   // ?TabPresenceInterface; null removes it
+$tm->onTabsRemoved(fn (array $tabIds) => ...); // list<string>, after the removal is saved
+```
+
+`cleanupInactiveTabs($n)` rules:
+- Presence set and `isReliable() === true`: `lastSeen()` called **once** with all tab ids (skipped when there are no tabs).
+  - Tab in the result (int value): removed iff `max(last_active, lastSeen) < time() - $n`. `is_active` is ignored.
+  - Tab not in the result (or non-int value): usual rule (`is_active === false && last_active < time() - $n`).
+- No presence, unreliable, or `isReliable()`/`lastSeen()` throws: usual rule for every tab. Exceptions are logged with
+  `error_log()` and never propagated; a failing source never causes a deletion.
+- Listeners are not called when nothing was removed. A throwing listener is logged; the cleanup stays done and the
+  other listeners still run.
+- `TabHandlerInterface` (sessionadmin) is unchanged: configure presence on the `SessionAdminBridge` instance before
+  `setTabHandler()`; sessionadmin keeps calling `cleanupInactiveTabs($n)`.
+
+JS contract:
+
+```js
+TabManagerClient.useLiveness(source); // EventTarget: connected (detail.reconnected), disconnected, unavailable, available
+TabManagerClient.sessionLost();       // stop heartbeat + dispatch 'tabmanager:session-lost' { tabId }
+```
+
+| Source event | Effect |
+|---|---|
+| `connected` | `heartbeat.stop()`; `liveness.connected = true`; if `detail.reconnected === true` → `tabStatus.check()` |
+| `disconnected` / `unavailable` | `liveness.connected = false`; if visible, tab id set and not lost: `tabStatus.check()`, then `heartbeat.start()` only if still indexed (else `sessionLost()`) |
+| `available` | nothing (wait for `connected`) |
+
+- While connected, `visibilitychange` → visible still runs `tabStatus.check()` but does not restart the heartbeat.
+- `useLiveness()` again replaces the source (old listeners removed, `connected` reset, heartbeat restarted if wanted until the new source connects); `useLiveness(null)` detaches and restores the heartbeat.
+- `tabStatus.check()` calls `sessionLost()` itself when the tab is not indexed (single path). Concurrent calls share
+  one in-flight request (`tabStatus._inflight`). After `sessionLost()`, `TabManagerClient._lost` is true: the event is not
+  dispatched again and the heartbeat does not restart until a check finds the tab indexed again.
+- The client also runs `tabStatus.check()` on the Page Lifecycle `resume` event (may dispatch `session-lost` while the
+  tab is still hidden).
+- JS changes for every app (with or without `useLiveness()`): a manual `tabStatus.check()` returning false dispatches the
+  event and stops the heartbeat; `resume` check; `session-lost` once per loss; shared in-flight check. PHP behavior
+  without `setPresence()` is unchanged.
 
 ## Common mistakes
 
@@ -424,7 +491,9 @@ $cart = $session->tabHandler->get('cart');
 composer test
 ```
 
-67 tests, 114 assertions. All public methods of `TabManager` are covered, including `isTabIndexed`, `cleanupInactiveTabs`, and constructor store injection.
+82 tests, 152 assertions. All public methods of `TabManager` are covered, including `isTabIndexed`, `cleanupInactiveTabs` (with and without presence), `setPresence`, `onTabsRemoved`, and constructor store injection. `FakeTabPresence` (in the test file) is a configurable `TabPresenceInterface`.
+
+JS client tests (no npm dependencies, Node >= 18): `composer test-js` (= `node --test tests/js/`). They load `assets/seba1rx_tabmanagerclient.js` in a `vm` context with fake `document`/`fetch`/timers and cover `useLiveness`, `sessionLost`, `tabStatus.check`, visibility and `resume` (18 tests).
 
 Tests use `ArraySessionStore` — an in-memory implementation of `SessionStoreInterface` defined in the test file. No PHP session functions, no files written to disk, fully isolated.
 

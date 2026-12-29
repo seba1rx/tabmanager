@@ -283,9 +283,39 @@ const TabManagerClient = {
         },
 
         /**
+         * Asks the server whether this tab is still indexed. When it is not,
+         * calls TabManagerClient.sessionLost() (stops the heartbeat and
+         * dispatches 'tabmanager:session-lost'), so every detection path ends
+         * in the same place.
+         *
+         * Only one request runs at a time: concurrent callers (e.g. 'resume'
+         * followed by 'visibilitychange' on a frozen tab) share its promise.
+         *
          * @returns {Promise<boolean>} true if indexed, false if not found
          */
-        check: async () => {
+        check: () => {
+            const status = TabManagerClient.tabStatus;
+            if (!status._inflight) {
+                status._inflight = status._request().finally(() => {
+                    status._inflight = null;
+                });
+            }
+            return status._inflight;
+        },
+
+        /**
+         * Promise of the check in flight, shared by concurrent check() calls.
+         * @type {Promise<boolean>|null}
+         */
+        _inflight: null,
+
+        /**
+         * Performs one tab-status request (see check()).
+         *
+         * @returns {Promise<boolean>} true if indexed or on error, false if not found
+         */
+        _request: async () => {
+            let indexed;
             try {
                 const response = await fetch(TabManagerClient.tabStatus.url, {
                     method: 'GET',
@@ -293,14 +323,149 @@ const TabManagerClient = {
                 });
                 if (!response.ok) return true;
                 const data = await response.json();
-                return data.indexed === true;
+                indexed = data.indexed === true;
             } catch (e) {
                 if (window.TABMANAGER_DEBUG) {
                     console.warn('[TabManagerClient] Tab status check failed:', e);
                 }
                 return true;
             }
+
+            if (indexed) {
+                TabManagerClient._lost = false;
+            } else {
+                TabManagerClient.sessionLost();
+            }
+            return indexed;
         },
+    },
+
+    /**
+     * True once the server reported that this tab lost its session data.
+     * Keeps the heartbeat from restarting (a beat would re-create the tab
+     * empty through touchTab()). Cleared when tabStatus.check() finds the
+     * tab indexed again.
+     * @type {boolean}
+     */
+    _lost: false,
+
+    /**
+     * Declares that this tab lost its server-side session data: stops the
+     * heartbeat and dispatches 'tabmanager:session-lost' on document with
+     * detail { tabId }. Called by tabStatus.check() and by push channels
+     * (e.g. a websocket message) that learn about the loss first.
+     *
+     * The event is dispatched once per loss: further calls only keep the
+     * heartbeat stopped, until tabStatus.check() finds the tab indexed again.
+     *
+     * @returns {void}
+     */
+    sessionLost: () => {
+        TabManagerClient.heartbeat.stop();
+        if (TabManagerClient._lost) return;
+        TabManagerClient._lost = true;
+        document.dispatchEvent(new CustomEvent('tabmanager:session-lost', {
+            detail: { tabId: TabManagerClient.tab.id },
+        }));
+    },
+
+    /**
+     * Optional liveness source (e.g. a websocket connection) that tells the
+     * server this tab is alive without the HTTP heartbeat.
+     */
+    liveness: {
+        /**
+         * Source passed to useLiveness(), or null.
+         * @type {EventTarget|null}
+         */
+        source: null,
+
+        /**
+         * True between the source's 'connected' and its next
+         * 'disconnected' / 'unavailable'. While true the heartbeat stays off.
+         * @type {boolean}
+         */
+        connected: false,
+
+        /**
+         * Listeners attached to the current source, kept to detach them.
+         * @type {Object<string, Function>|null}
+         */
+        _handlers: null,
+    },
+
+    /**
+     * Whether the HTTP heartbeat should run right now: the tab is visible,
+     * has an id, has not lost its session and no liveness source is connected.
+     *
+     * @returns {boolean}
+     */
+    _heartbeatWanted: () => {
+        return document.visibilityState === 'visible'
+            && !!TabManagerClient.tab.id
+            && !TabManagerClient._lost
+            && !TabManagerClient.liveness.connected;
+    },
+
+    /**
+     * Uses an EventTarget as liveness source. It must emit:
+     * - 'connected' (detail.reconnected: boolean): the heartbeat stops; on a
+     *   reconnection tabStatus.check() runs, since the tab may have lost its
+     *   data while disconnected.
+     * - 'disconnected' / 'unavailable': when the tab is visible,
+     *   tabStatus.check() runs and, if the tab is still indexed, the
+     *   heartbeat resumes as fallback.
+     * - 'available': ignored; the following 'connected' does the work.
+     *
+     * Calling it again replaces the previous source; null detaches it and
+     * restores the plain heartbeat behavior.
+     *
+     * @param {EventTarget|null} source
+     * @returns {void}
+     */
+    useLiveness: (source) => {
+        const liveness = TabManagerClient.liveness;
+
+        if (liveness.source && liveness._handlers) {
+            for (const [type, handler] of Object.entries(liveness._handlers)) {
+                liveness.source.removeEventListener(type, handler);
+            }
+        }
+        liveness.source = null;
+        liveness._handlers = null;
+        liveness.connected = false;
+
+        // The old source may have been connected (heartbeat off): until the
+        // new one reports 'connected', the heartbeat covers the tab.
+        if (TabManagerClient._heartbeatWanted()) TabManagerClient.heartbeat.start();
+        if (!source) return;
+
+        // Check first: a tab removed while connected would otherwise be
+        // re-created empty by the next beat (touchTab()) and never see
+        // 'tabmanager:session-lost'.
+        const fallback = async () => {
+            liveness.connected = false;
+            if (!TabManagerClient._heartbeatWanted()) return;
+            const indexed = await TabManagerClient.tabStatus.check();
+            if (indexed && TabManagerClient._heartbeatWanted()) TabManagerClient.heartbeat.start();
+        };
+
+        liveness._handlers = {
+            connected: (event) => {
+                liveness.connected = true;
+                TabManagerClient.heartbeat.stop();
+                if (event?.detail?.reconnected === true) {
+                    TabManagerClient.tabStatus.check();
+                }
+            },
+            disconnected: fallback,
+            unavailable: fallback,
+        };
+
+        for (const [type, handler] of Object.entries(liveness._handlers)) {
+            source.addEventListener(type, handler);
+        }
+        liveness.source = source;
     },
 
     /**
@@ -351,27 +516,29 @@ const TabManagerClient = {
         // Heartbeat: run only while the tab is visible.
         // On visibilitychange to visible (tab unfreeze or user switching back):
         // send an immediate beat then resume the interval.
-        if (document.visibilityState === 'visible') {
+        // A connected liveness source (useLiveness) replaces the heartbeat.
+        if (document.visibilityState === 'visible' && !TabManagerClient.liveness.connected) {
             TabManagerClient.heartbeat.start();
         }
 
         // On visibility restore, verify the tab still exists before resuming
         // the heartbeat. If it was cleaned up server-side while suspended,
-        // dispatch 'tabmanager:session-lost' so the app can warn the user.
+        // check() calls sessionLost(), which dispatches 'tabmanager:session-lost'.
         document.addEventListener('visibilitychange', async () => {
             if (document.visibilityState === 'visible') {
                 const indexed = await TabManagerClient.tabStatus.check();
-                if (!indexed) {
-                    document.dispatchEvent(new CustomEvent('tabmanager:session-lost', {
-                        detail: { tabId: TabManagerClient.tab.id },
-                    }));
-                    return;
-                }
+                if (!indexed || TabManagerClient.liveness.connected) return;
                 TabManagerClient.heartbeat.send();
                 TabManagerClient.heartbeat.start();
             } else {
                 TabManagerClient.heartbeat.stop();
             }
+        });
+
+        // Page Lifecycle: a frozen tab may come back without a
+        // visibilitychange, so re-check its session on 'resume'.
+        document.addEventListener('resume', () => {
+            TabManagerClient.tabStatus.check();
         });
 
         if (window.TABMANAGER_DEBUG) {

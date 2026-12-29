@@ -2,7 +2,7 @@
 
 All notable changes to `seba1rx/tabmanager`. Earlier versions (1.0.0–1.2.0) are described by their git tags.
 
-## Unreleased (1.3.0)
+## 1.3.0 (2026-12-29)
 
 Optional server-side presence (e.g. a websocket server) so hidden, frozen or reloading tabs are not deleted by
 `cleanupInactiveTabs()`, and the client learns about a lost session without waiting for a `visibilitychange`.

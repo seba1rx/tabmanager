@@ -21,8 +21,10 @@ const TAB_ID = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
  *
  * @param {{ indexed?: boolean, visible?: boolean }} options
  */
-async function loadClient({ indexed = true, visible = true } = {}) {
+async function loadClient({ indexed = true, visible = true, readyState = 'loading' } = {}) {
     const document = new EventTarget();
+    // 'loading': the auto-init waits for DOMContentLoaded (never fired here) and the test calls init()
+    document.readyState = readyState;
     document.visibilityState = visible ? 'visible' : 'hidden';
     document.cookie = '';
 
@@ -30,7 +32,7 @@ async function loadClient({ indexed = true, visible = true } = {}) {
     const timers = new Set();
     let nextTimer = 1;
     const fetchCalls = [];
-    const status = { indexed };
+    const status = { indexed, hang: false };
 
     const context = {
         document,
@@ -50,8 +52,13 @@ async function loadClient({ indexed = true, visible = true } = {}) {
         setTimeout: (fn) => { fn(); return 0; },
         setInterval: () => { const id = nextTimer++; timers.add(id); return id; },
         clearInterval: (id) => { timers.delete(id); },
+        AbortSignal,
         fetch: async (url, init) => {
-            fetchCalls.push({ url, method: init?.method });
+            fetchCalls.push({ url, method: init?.method, signal: init?.signal });
+            if (status.hang && url.endsWith('/tab-status')) {
+                // a server that never answers: only the abort signal ends it
+                return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+            }
             return { ok: true, json: async () => ({ indexed: status.indexed }) };
         },
         addEventListener: () => {},
@@ -61,7 +68,15 @@ async function loadClient({ indexed = true, visible = true } = {}) {
     vm.runInContext(SOURCE + '\n;globalThis.TabManagerClient = TabManagerClient;', context);
 
     const client = context.TabManagerClient;
-    await client.init();
+    const startedBeforeDomReady = client._initPromise !== null;
+    if (readyState === 'loading') {
+        await client.init();
+    } else if (readyState === 'interactive') {
+        document.dispatchEvent(new Event('DOMContentLoaded'));
+        await client.ready;
+    } else {
+        await client.ready;
+    }
     fetchCalls.length = 0;
 
     const lost = [];
@@ -69,6 +84,8 @@ async function loadClient({ indexed = true, visible = true } = {}) {
 
     return {
         client,
+        context,
+        startedBeforeDomReady,
         document,
         fetchCalls,
         lost,
@@ -84,6 +101,12 @@ async function loadClient({ indexed = true, visible = true } = {}) {
 const flush = () => new Promise((r) => setImmediate(r));
 const emit = (source, type, detail) => source.dispatchEvent(new CustomEvent(type, { detail }));
 const statusCalls = (env) => env.fetchCalls.filter((c) => c.url === '/tabmanager/tab-status').length;
+
+test('a script loaded after DOMContentLoaded initializes itself and resolves ready', async () => {
+    const env = await loadClient({ readyState: 'complete' });
+    assert.equal(env.client.tab.id, TAB_ID);
+    assert.equal(env.beating(), true);
+});
 
 test('without useLiveness the heartbeat runs while visible (unchanged behavior)', async () => {
     const env = await loadClient();
@@ -321,4 +344,33 @@ test('resume (Page Lifecycle) runs tabStatus.check()', async () => {
     env.document.dispatchEvent(new Event('resume'));
     await flush();
     assert.equal(statusCalls(env), 1);
+});
+
+test('a tab-status request that never answers gives up after the timeout and keeps the tab', async () => {
+    const env = await loadClient();
+    env.context.TABMANAGER_STATUS_TIMEOUT = 50;
+    env.status.hang = true;
+
+    const indexed = await env.client.tabStatus.check();
+
+    assert.equal(indexed, true, 'a timeout counts as an error: the tab is not reported lost');
+    assert.deepEqual(env.lost, []);
+    assert.ok(env.fetchCalls.at(-1).signal, 'the request carries an abort signal');
+});
+
+test('init() runs once: a manual call after the auto-start keeps the tab id and sends one new-tab', async () => {
+    const env = await loadClient({ readyState: 'complete' });
+    const first = env.client.init();
+    const second = env.client.init();
+    assert.equal(first, second, 'the same promise');
+    await second;
+    assert.equal(env.client.tab.id, TAB_ID);
+    assert.equal(env.fetchCalls.filter((c) => c.url === '/tabmanager/new-tab').length, 0, 'no second registration');
+});
+
+test('a deferred script (readyState interactive) still waits for DOMContentLoaded', async () => {
+    const env = await loadClient({ readyState: 'interactive' });
+    assert.equal(env.startedBeforeDomReady, false, 'a later deferred script can still set TABMANAGER_*_URL');
+    assert.equal(env.client.tab.id, TAB_ID);
+    assert.equal(env.beating(), true);
 });

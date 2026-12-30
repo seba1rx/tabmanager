@@ -312,14 +312,23 @@ const TabManagerClient = {
         /**
          * Performs one tab-status request (see check()).
          *
+         * Gives up after window.TABMANAGER_STATUS_TIMEOUT ms (10000 by default): a timeout counts
+         * as an error.
+         *
          * @returns {Promise<boolean>} true if indexed or on error, false if not found
          */
         _request: async () => {
             let indexed;
             try {
+                // a hung request would hold every shared check() (and the fallback heartbeat)
+                const ms = window.TABMANAGER_STATUS_TIMEOUT ?? 10000;
+                const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+                    ? AbortSignal.timeout(ms)
+                    : undefined;
                 const response = await fetch(TabManagerClient.tabStatus.url, {
                     method: 'GET',
                     headers: TabManagerClient.getHeaders(),
+                    signal,
                 });
                 if (!response.ok) return true;
                 const data = await response.json();
@@ -475,9 +484,26 @@ const TabManagerClient = {
      * - Registers ownership listener so future duplicate tabs can detect this one
      * - Starts the heartbeat while the tab is visible
      *
+     * Runs once: later calls (e.g. an app that called it by hand for a script loaded late)
+     * return the same promise. A second run would answer its own BroadcastChannel probe,
+     * take itself for a duplicate and switch to a new tab id.
+     *
      * @returns {Promise<void>}
      */
-    init: async () => {
+    init: () => {
+        TabManagerClient._initPromise ??= TabManagerClient._init();
+        return TabManagerClient._initPromise;
+    },
+
+    /** @type {Promise<void>|null} The run of init(), shared by every call. */
+    _initPromise: null,
+
+    /**
+     * The body of init() (see init()).
+     *
+     * @returns {Promise<void>}
+     */
+    _init: async () => {
         // Get or generate a candidate UUID from sessionStorage
         TabManagerClient.tab.assignTabUuid();
         const candidateId = TabManagerClient.tab.id;
@@ -562,10 +588,20 @@ const TabManagerClient = {
     ready: null,
 };
 
-// Run automatically on DOMContentLoaded and expose the completion promise.
+// Run automatically once the DOM is ready and expose the completion promise.
+// A script inserted after DOMContentLoaded (e.g. by an SPA) would never see that
+// event: it waits for `load` instead, or starts right away once the page has loaded.
+// Scripts with defer or type=module still start on DOMContentLoaded, as before.
 TabManagerClient.ready = new Promise((resolve) => {
-    document.addEventListener('DOMContentLoaded', async () => {
+    const start = async () => {
         await TabManagerClient.init();
         resolve();
-    });
+    };
+    if (document.readyState === 'complete') {
+        start();
+    } else {
+        // whichever comes first; init() runs once
+        document.addEventListener('DOMContentLoaded', start, { once: true });
+        window.addEventListener('load', start, { once: true });
+    }
 });

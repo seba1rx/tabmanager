@@ -66,7 +66,7 @@ Set config globals **before** the script tag.
 </head>
 ```
 
-`init()` runs automatically on `DOMContentLoaded`. It:
+`init()` runs automatically on `DOMContentLoaded`. A script inserted after that event (e.g. by an SPA) starts on `load`, or right away if the page already loaded (before 1.4.0 it never ran and `ready` never resolved); `defer`/module scripts still start on `DOMContentLoaded`. `init()` runs once: later calls return the same promise. It:
 - Reads or generates a UUID from `sessionStorage` key `unique-tab-id`
 - Runs a `BroadcastChannel` ownership check (~80 ms) to detect duplicate tabs
 - Sets cookie `TABMANAGER_TABID` (shared fallback — do not rely on it for isolation)
@@ -215,6 +215,7 @@ If neither is present, `set()` does nothing. If the tab is not registered, `set(
 | `window.TABMANAGER_NEW_TAB_URL` | `'/tabmanager/new-tab'` | Override new-tab registration endpoint |
 | `window.TABMANAGER_TAB_CLOSE_URL` | `'/tabmanager/tab-close'` | Override tab-close notification endpoint |
 | `window.TABMANAGER_TAB_STATUS_URL` | `'/tabmanager/tab-status'` | Override tab-status check endpoint |
+| `window.TABMANAGER_STATUS_TIMEOUT` | `10000` | ms before a tab-status request gives up (an error: the tab is kept, no session-lost) |
 
 ## HTTP endpoints (auto-registered by bootstrap)
 
@@ -229,6 +230,8 @@ If neither is present, `set()` does nothing. If the tab is not registered, `set(
 | `POST` | `/tabmanager/debug/delete-tab` | Debug UI | Destroys one tab's session entry |
 
 Bootstrap intercepts matching URIs and calls `exit` — these requests never reach the application router.
+
+**Switch them off (1.4.0):** `define('TABMANAGER_ENDPOINTS', false)` **before** `require 'vendor/autoload.php'` (Composer runs `bin/bootstrap.php` while loading the autoloader), or the environment variable `TABMANAGER_ENDPOINTS=off` (`0`, `false`; case-insensitive). Any other value, or `define('TABMANAGER_ENDPOINTS', true)`, keeps them on; the default is on. Use it when the app has its own session (sessionadmin with a custom name: the bootstrap would open a native session with the default name) or its own `/tabmanager/*` routes. Then serve the client URLs (`window.TABMANAGER_*_URL`) from app routes that run inside the app session and call `indexNewTab()`, `touchTab()`, `markInactiveTab()`, `isTabIndexed()` after `TabManager::isValidTabId()`.
 
 ## Framework and SPA router considerations
 
@@ -491,9 +494,9 @@ $cart = $session->tabHandler->get('cart');
 composer test
 ```
 
-82 tests, 152 assertions. All public methods of `TabManager` are covered, including `isTabIndexed`, `cleanupInactiveTabs` (with and without presence), `setPresence`, `onTabsRemoved`, and constructor store injection. `FakeTabPresence` (in the test file) is a configurable `TabPresenceInterface`.
+86 tests, 169 assertions. All public methods of `TabManager` are covered, including `isTabIndexed`, `cleanupInactiveTabs` (with and without presence), `setPresence`, `onTabsRemoved`, and constructor store injection. `FakeTabPresence` (in the test file) is a configurable `TabPresenceInterface`.
 
-JS client tests (no npm dependencies, Node >= 18): `composer test-js` (= `node --test tests/js/`). They load `assets/seba1rx_tabmanagerclient.js` in a `vm` context with fake `document`/`fetch`/timers and cover `useLiveness`, `sessionLost`, `tabStatus.check`, visibility and `resume` (18 tests).
+JS client tests (no npm dependencies, Node >= 18): `composer test-js` (= `node --test tests/js/`). They load `assets/seba1rx_tabmanagerclient.js` in a `vm` context with fake `document`/`fetch`/timers and cover `useLiveness`, `sessionLost`, `tabStatus.check` (with its timeout), visibility, `resume` and late loading (22 tests). `tests/BootstrapEndpointsTest.php` checks the `TABMANAGER_ENDPOINTS` switch in child processes.
 
 Tests use `ArraySessionStore` — an in-memory implementation of `SessionStoreInterface` defined in the test file. No PHP session functions, no files written to disk, fully isolated.
 

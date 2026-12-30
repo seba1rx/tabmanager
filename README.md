@@ -63,7 +63,7 @@ Add the script tag **before** your own application scripts. Optionally set confi
 </head>
 ```
 
-The client runs automatically on `DOMContentLoaded`. It assigns a UUID to the tab, detects duplicates, sets a fallback cookie, notifies the backend, and starts the heartbeat.
+The client runs automatically on `DOMContentLoaded` (since 1.4.0 also when the script is inserted after it, e.g. by an SPA: then on `load`, or right away if the page already loaded; `init()` runs once). It assigns a UUID to the tab, detects duplicates, sets a fallback cookie, notifies the backend, and starts the heartbeat.
 
 ---
 
@@ -168,6 +168,15 @@ Registered automatically on every `require 'vendor/autoload.php'`:
 | `POST` | `/tabmanager/debug/delete-tab` | Delete a tab session (debug only) |
 
 > These endpoints intercept the request before your application router runs and call `exit`. They are invisible to your framework.
+
+**Switching them off (1.4.0).** An app with its own session handling (e.g. sessionadmin with a custom session name) or its own `/tabmanager/*` routes can turn the automatic endpoints off and serve the client from its own routes (point `window.TABMANAGER_*_URL` at them). Do it **before** `require 'vendor/autoload.php'`, because Composer runs the bootstrap while loading the autoloader:
+
+```php
+define('TABMANAGER_ENDPOINTS', false);   // or the environment variable TABMANAGER_ENDPOINTS=off (also 0 or false)
+require __DIR__ . '/vendor/autoload.php';
+```
+
+The default stays on, so existing integrations keep working. Each own route calls the same `TabManager` methods as the bootstrap: `indexNewTab()`, `touchTab()`, `markInactiveTab()` and `isTabIndexed()`, after validating the id with `TabManager::isValidTabId()`.
 
 Debug endpoints are only accessible when `define('TABMANAGER_DEBUG', true)` is set. There is no IP-based fallback — REMOTE_ADDR checks were removed because reverse proxies always report 127.0.0.1 as the client IP.
 
@@ -275,6 +284,7 @@ Set these globals **before** loading the script:
 | `window.TABMANAGER_NEW_TAB_URL` | `/tabmanager/new-tab` | Override new-tab registration endpoint |
 | `window.TABMANAGER_TAB_CLOSE_URL` | `/tabmanager/tab-close` | Override tab-close notification endpoint |
 | `window.TABMANAGER_TAB_STATUS_URL` | `/tabmanager/tab-status` | Override tab-status check endpoint |
+| `window.TABMANAGER_STATUS_TIMEOUT` | `10000` | Milliseconds before a tab-status request gives up (counts as an error: the tab is kept) |
 
 ---
 
@@ -487,7 +497,7 @@ $ready = $session->tabHandler->isTabIndexed(); // false until JS fires
 
 `SessionAdminBridge` does not call `session_start()` in its constructor — SessionAdmin starts the session with the correct name and cookie parameters. Once the session is active, all tab methods work normally.
 
-**Bootstrap endpoints and custom session names:** When SessionAdmin configures a custom session name (e.g. `$this->sessionName = 'my_app'`), the tabmanager bootstrap endpoints (`/tabmanager/new-tab`, `/tabmanager/heartbeat`, etc.) must use the same session name. Set `session_name()` before `require 'vendor/autoload.php'` in the entry point that handles those requests, or route them through a script that calls `$session->activateSession()` first.
+**Bootstrap endpoints and custom session names:** When SessionAdmin configures a custom session name (e.g. `$this->sessionName = 'my_app'`), the tabmanager bootstrap endpoints (`/tabmanager/new-tab`, `/tabmanager/heartbeat`, etc.) must use the same session name. Set `session_name()` before `require 'vendor/autoload.php'` in the entry point that handles those requests, or route them through a script that calls `$session->activateSession()` first. Since 1.4.0 the simplest option is to switch the bootstrap endpoints off (`define('TABMANAGER_ENDPOINTS', false)` before the autoloader, see "HTTP Endpoints") and serve them from routes that run inside the sessionadmin session.
 
 ---
 

@@ -2,6 +2,28 @@
 
 All notable changes to `seba1rx/tabmanager`. Earlier versions (1.0.0–1.2.0) are described by their git tags.
 
+## 1.4.0 (2026-12-29)
+
+No behavior changes for existing integrations: the bootstrap endpoints stay on by default.
+
+### Added
+- `bin/bootstrap.php` endpoints can be switched off: `define('TABMANAGER_ENDPOINTS', false)` before requiring
+  `vendor/autoload.php`, or the environment variable `TABMANAGER_ENDPOINTS=off` (`0`, `false`). For apps with their own
+  session (sessionadmin with a custom name, where the bootstrap would open a native session with the default name) or
+  their own `/tabmanager/*` routes, which then serve the client URLs themselves. A later major version may make the
+  endpoints opt-in.
+- JS: `window.TABMANAGER_STATUS_TIMEOUT` (10000 ms by default). A tab-status request that does not answer in time is
+  aborted and counts as an error (the tab is kept): a hung request no longer holds every shared `check()` and the
+  fallback heartbeat.
+
+### Fixed
+- JS: a client script inserted after `DOMContentLoaded` (e.g. by an SPA) never ran `init()`, so the tab was not
+  registered and `TabManagerClient.ready` never resolved. It now starts on `load`, or right away when the page has
+  already loaded. Scripts with `defer` or `type="module"` still start on `DOMContentLoaded`.
+- JS: `TabManagerClient.init()` runs once; later calls return the same promise. An app that called it by hand (e.g. as
+  a workaround for the case above) no longer runs it twice, which made the tab take itself for a duplicate and switch
+  to a new id.
+
 ## 1.3.0 (2026-12-29)
 
 Optional server-side presence (e.g. a websocket server) so hidden, frozen or reloading tabs are not deleted by

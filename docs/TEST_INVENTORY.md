@@ -185,6 +185,19 @@ Test file: `tests/TabManagerTest.php` — run with `composer test`.
 | 16 | `sessionLost()` twice | One event; another after the tab is indexed again and lost again |
 | 17 | Two concurrent `tabStatus.check()` | One request |
 | 18 | `resume` + `visibilitychange` on a lost tab | One request, one event |
+| 19 | Script loaded after the page loaded (`readyState` `complete`) | Initializes by itself; `ready` resolves; heartbeat on |
+| 20 | tab-status request that never answers | Aborted after `TABMANAGER_STATUS_TIMEOUT`; returns `true`, no `session-lost` |
+| 21 | `init()` called again after the auto-start | Same promise; tab id kept; no second registration |
+| 22 | Deferred script (`readyState` `interactive`) | Waits for `DOMContentLoaded` |
+
+## Bootstrap endpoints switch (`tests/BootstrapEndpointsTest.php`, child processes)
+
+| # | Scenario | Expected |
+|---|----------|----------|
+| 1 | Default | `GET /tabmanager/tab-status` answered by the bootstrap |
+| 2 | `define('TABMANAGER_ENDPOINTS', false)` before the autoloader | Request reaches the app |
+| 3 | `TABMANAGER_ENDPOINTS` = `off`, `0`, `false`, ` OFF ` | Request reaches the app |
+| 4 | `TABMANAGER_ENDPOINTS=on`, or the constant `true` | Bootstrap answers |
 
 ---
 
@@ -227,7 +240,7 @@ Covered through `set()` and `get()` behavior:
 
 The following are excluded from unit tests because they involve HTTP-level behavior (`exit`, superglobal routing, header output) that requires process isolation or integration-level testing:
 
-- `bin/bootstrap.php` endpoint routing and responses
+- `bin/bootstrap.php` endpoint routing and responses (only the on/off switch is tested, see above)
 - UUID validation gate in bootstrap (covered indirectly by `isValidTabId` tests)
 - Debug endpoint access control (`TABMANAGER_DEBUG` constant)
 

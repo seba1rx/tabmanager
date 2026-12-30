@@ -11,11 +11,22 @@ declare(strict_types=1);
  *  - GET  /tabmanager/debug_js    (requires TABMANAGER_DEBUG=true)
  *  - GET  /tabmanager/debug_html  (requires TABMANAGER_DEBUG=true)
  *  - POST /tabmanager/debug/delete-tab (requires TABMANAGER_DEBUG=true)
+ *
+ * Composer runs this file when the autoloader loads, so every app that installs the package
+ * answers these paths with a native PHP session (session_start() with the default name).
+ * An app with its own session (e.g. sessionadmin) or its own /tabmanager/* routes switches
+ * them off, before requiring vendor/autoload.php:
+ *  - define('TABMANAGER_ENDPOINTS', false);  or
+ *  - the environment variable TABMANAGER_ENDPOINTS=off (also 0 or false).
+ * Then it serves the client's URLs (TABMANAGER_*_URL in JS) from its own routes.
  */
 
 use Seba1rx\TabManager\TabManager;
 
-if (!defined('__SEBA1RX_TABMANAGER_BOOTSTRAPPED__')) {
+$tabmanagerEndpointsOff = (defined('TABMANAGER_ENDPOINTS') && TABMANAGER_ENDPOINTS === false)
+    || in_array(strtolower(trim((string) getenv('TABMANAGER_ENDPOINTS'))), ['0', 'false', 'off'], true);
+
+if (!$tabmanagerEndpointsOff && !defined('__SEBA1RX_TABMANAGER_BOOTSTRAPPED__')) {
     define('__SEBA1RX_TABMANAGER_BOOTSTRAPPED__', true);
 
     // SEC-06: parse_url() returns null for malformed URIs; cast to string to
